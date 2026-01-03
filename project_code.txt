@@ -1,0 +1,601 @@
+File: lib/main.dart
+--------------------------------------------------------------------------------
+import 'package:flutter/material.dart';
+import 'package:camera/camera.dart';
+
+import 'globals.dart';
+import 'services/evidence_manager.dart';
+import 'db/database_helper.dart';
+import 'app.dart';
+
+// --- MAIN APP ---
+// Entry point of the application.
+// This is the first function that runs when you open the app.
+void main() async {
+  // Ensure that Flutter's engine is ready before we do any setup.
+  WidgetsFlutterBinding.ensureInitialized();
+  try {
+    // 1. Hardware Setup: Check for available cameras on the phone.
+    // We store this list in a global variable so we can use it later to record video.
+    cameras = await availableCameras();
+  } catch (e) {
+    print("Camera init failed: $e");
+  }
+
+  // 2. Database Setup: Make sure the local database is ready.
+  // This is used to save your emergency contacts.
+  await DatabaseHelper.instance.database;
+
+  // 3. Service Setup: Check for any previously recorded videos.
+  await EvidenceManager().loadExistingFiles();
+
+  // 4. Start the App: Launch the main interface (SahasiApp).
+  runApp(const SahasiApp());
+}
+
+
+File: lib/app.dart
+--------------------------------------------------------------------------------
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart'; // Needed for MethodChannel
+import 'config/app_config.dart';
+import 'services/settings_service.dart';
+import 'localization/app_localizations.dart';
+import 'screens/main_navigation_screen.dart';
+
+// --- ROOT APP WIDGET ---
+// This widget is the root of your application.
+// It holds data that needs to be shared across the entire app, like the Language and SOS status.
+class SahasiApp extends StatefulWidget {
+  const SahasiApp({super.key});
+  @override
+  State<SahasiApp> createState() => SahasiAppState();
+
+  // Access the state of the app from anywhere in the widget tree.
+  // This allows child screens (like HomePage) to talk to this parent widget.
+  static SahasiAppState of(BuildContext context) => context.findAncestorStateOfType<SahasiAppState>()!;
+}
+
+// State for SahasiApp, managing global app state like language and SOS status
+class SahasiAppState extends State<SahasiApp> {
+  // Default language is English ('en')
+  String _currentLanguageCode = 'en';
+  // Tracks if the SOS mode is currently running (True = Danger, False = Safe)
+  bool _isSOSActive = false;
+
+  // Getter for SOS active status
+  bool get isSOSActive => _isSOSActive;
+
+  @override
+  void initState() {
+    super.initState();
+    // When the app starts, we load the saved settings (like preferred language).
+    _loadSettings();
+  }
+
+  // Load initial settings
+  void _loadSettings() async {
+    final language = await SettingsService().getSetting(AppConfig.keyLanguage);
+    setState(() => _currentLanguageCode = language);
+    final doubleTap = await SettingsService().getSetting(AppConfig.keyDoubleTapSos);
+    _updateNativeThreshold(doubleTap);
+  }
+
+  // Set application language
+  void setLanguage(String code) async {
+    await SettingsService().setSetting(AppConfig.keyLanguage, code);
+    setState(() => _currentLanguageCode = code);
+  }
+
+  // Set SOS active status
+  void setIsSOSActive(bool active) => setState(() => _isSOSActive = active);
+
+  // Update native code about double tap setting
+  void _updateNativeThreshold(bool doubleTap) {
+    const platform = MethodChannel('sahasi_sos_channel');
+    try {
+      platform.invokeMethod('setSOSThreshold', {'count': doubleTap ? 2 : 3});
+    } catch(e) {
+      print("Error setting threshold: $e");
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'SAHASI',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        primarySwatch: Colors.purple,
+        scaffoldBackgroundColor: const Color(0xFFF5F0FA),
+        useMaterial3: true,
+        fontFamily: 'Roboto',
+        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF9C27B0)),
+      ),
+      // Inject localization
+      builder: (context, child) => AppLocalizationsWidget(
+        localizations: AppLocalizations(_currentLanguageCode),
+        child: child!,
+      ),
+      home: MainNavigationScreen(key: ValueKey(_currentLanguageCode), isSOSActive: _isSOSActive),
+    );
+  }
+}
+
+
+File: lib/screens/main_navigation_screen.dart
+--------------------------------------------------------------------------------
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:permission_handler/permission_handler.dart';
+import '../localization/app_localizations.dart';
+import '../services/settings_service.dart';
+import '../services/evidence_manager.dart';
+import '../services/location_service.dart';
+import '../config/app_config.dart';
+import '../db/database_helper.dart';
+import '../app.dart';
+import 'home_page.dart';
+import 'contacts_page.dart';
+import 'fake_call_page.dart';
+import 'evidence_access_screen.dart';
+import 'settings_page.dart';
+import 'sos_timer_screen.dart';
+
+// --- MAIN NAVIGATION ---
+// This screen handles the bottom navigation bar and switching between main screens.
+// It acts as the "Shell" of the application.
+// Crucially, it also contains the central logic for what happens when you press SOS.
+class MainNavigationScreen extends StatefulWidget {
+  final bool isSOSActive;
+  const MainNavigationScreen({super.key, required this.isSOSActive});
+
+  @override
+  State<MainNavigationScreen> createState() => _MainNavigationScreenState();
+}
+
+class _MainNavigationScreenState extends State<MainNavigationScreen> {
+  int _currentIndex = 0; // Tracks which tab is currently open (0 = Home, 1 = Contacts, etc.)
+  Timer? _locationTimer; // Timer to send location updates every few seconds
+  static const platform = MethodChannel('sahasi_sos_channel');
+
+  @override
+  void initState() {
+    super.initState();
+    // Start listening for hardware button presses (like power button double-click)
+    _initNativeListeners();
+    // Request critical permissions on startup
+    _checkPermissions();
+  }
+
+  // Request all necessary permissions on app start.
+  // If denied, show a dialog explaining why they are needed.
+  Future<void> _checkPermissions() async {
+    // List of critical permissions needed for the app to function.
+    // Note: We exclude Permission.storage here because on Android 13+, it is often denied
+    // (replaced by photos/videos), and we have a fallback to internal storage.
+    Map<Permission, PermissionStatus> statuses = await [
+      Permission.camera,
+      Permission.microphone,
+      Permission.location,
+      Permission.sms,
+      Permission.phone,
+    ].request();
+
+    // Check if any critical permission is permanently denied or denied
+    bool isAnyDenied = statuses.values.any((status) => status.isDenied || status.isPermanentlyDenied);
+
+    if (isAnyDenied && mounted) {
+      // Show a dialog forcing the user to allow permissions
+      showDialog(
+        context: context,
+        barrierDismissible: false, // User cannot click outside to close
+        builder: (context) => AlertDialog(
+          title: const Text("Permissions Required"),
+          content: const Text(
+            "This app requires Camera, Microphone, Location, SMS, and Phone permissions to function correctly (SOS, Recording, Calling). Please grant them in settings."
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                // Open app settings so user can manually enable permissions
+                openAppSettings();
+              },
+              child: const Text("Open Settings"),
+            ),
+            TextButton(
+              onPressed: () {
+                 // Retry checking permissions (this will just close the dialog and re-run check)
+                 Navigator.pop(context);
+                 _checkPermissions();
+              },
+               child: const Text("Retry"),
+            )
+          ],
+        ),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _locationTimer?.cancel();
+    super.dispose();
+  }
+
+  // Listen for native SOS triggers (e.g., power button presses)
+  void _initNativeListeners() {
+    platform.setMethodCallHandler((call) async {
+      if (call.method == 'onNativeSOS') {
+        if (!SahasiApp.of(context).isSOSActive) _triggerSOS();
+      }
+    });
+  }
+
+  // CENTRAL SOS TRIGGER LOGIC
+  // This is the most important function. It runs when SOS is activated.
+  // 1. Vibrates the phone.
+  // 2. Sets global state to 'Danger'.
+  // 3. Starts Video Recording.
+  // 4. Starts Location Sharing (SMS).
+  Future<void> _triggerSOS() async {
+    // 1. Feedback: Vibrate to confirm activation
+    HapticFeedback.heavyImpact();
+    final loc = context.loc;
+
+    // 2. Update State: Tell the whole app that SOS is now ACTIVE
+    final appState = SahasiApp.of(context);
+    if (appState.isSOSActive) return; // Prevent double trigger
+
+    appState.setIsSOSActive(true);
+
+    // Load settings and contacts to know what to do
+    final contacts = await DatabaseHelper.instance.readAllContacts();
+    final autoRecord = await SettingsService().getSetting(AppConfig.keyAutoRecord);
+    final autoShareLoc = await SettingsService().getSetting(AppConfig.keyShareLocation);
+    final smsIntervalSec = await SettingsService().getSetting(AppConfig.keySosIntervalSeconds);
+
+    List<String> statuses = ["Alert Sent"];
+
+    // 3. Evidence: Start recording video if enabled
+    if (autoRecord) {
+      await EvidenceManager().startRecording();
+      statuses.add("Recording ON");
+    }
+
+    // 4. Location: Send SMS with location if enabled
+    if (autoShareLoc) {
+      await _shareLocationViaSms(contacts);
+      statuses.add("Location Sharing ON");
+
+      // Keep sending location updates periodically
+      _locationTimer?.cancel();
+      _locationTimer = Timer.periodic(Duration(seconds: smsIntervalSec), (timer) async {
+        await _shareLocationViaSms(contacts);
+      });
+    }
+
+    final statusMessage = statuses.join(". ") + ".";
+
+    // Show the SOS active screen (Timer)
+    if (mounted) {
+       Navigator.of(context).push(MaterialPageRoute(builder: (context) => SOSTimerScreen(
+         stopSOS: _stopSOS,
+         formatTime: _formatTime,
+         statusMessage: statusMessage
+       )));
+    }
+  }
+
+  // Helper to share location via SMS
+  Future<void> _shareLocationViaSms(List<Map<String, dynamic>> contacts) async {
+    final selectedContacts = contacts.where((c) => c['is_selected'] == 1).toList();
+    if (selectedContacts.isEmpty) return;
+
+    if (await Permission.sms.request().isDenied || await Permission.location.request().isDenied) return;
+
+    final message = await LocationService.getSmartSOSMessage(context.loc.translate('sos_message'));
+
+    for (var contact in selectedContacts) {
+      try {
+        await platform.invokeMethod('sendBackgroundSMS', {'number': contact['number'], 'message': message});
+      } catch (e) { print("SMS Fail: $e"); }
+    }
+  }
+
+  // Stop SOS mode
+  Future<void> _stopSOS() async {
+    final appState = SahasiApp.of(context);
+    appState.setIsSOSActive(false);
+    _locationTimer?.cancel();
+    await EvidenceManager().stopRecording();
+  }
+
+  // Format time for SOS timer
+  String _formatTime(int totalSeconds) {
+    final minutes = (totalSeconds ~/ 60).toString().padLeft(2, '0');
+    final seconds = (totalSeconds % 60).toString().padLeft(2, '0');
+    return '$minutes:$seconds';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pages = [
+      HomePage(isSOSActive: widget.isSOSActive, onTriggerSOS: _triggerSOS),
+      const ContactsPage(),
+      const FakeCallPage(),
+      const EvidenceAccessScreen(),
+      const SettingsPage(),
+    ];
+
+    return Scaffold(
+      body: pages[_currentIndex],
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _currentIndex,
+        onDestinationSelected: (index) => setState(() => _currentIndex = index),
+        backgroundColor: Colors.white,
+        elevation: 10,
+        labelBehavior: NavigationDestinationLabelBehavior.alwaysHide,
+        destinations: const [
+          NavigationDestination(icon: Icon(Icons.shield_outlined), selectedIcon: Icon(Icons.shield, color: Colors.purple), label: ''),
+          NavigationDestination(icon: Icon(Icons.people_outline), selectedIcon: Icon(Icons.people, color: Colors.purple), label: ''),
+          NavigationDestination(icon: Icon(Icons.call_end_outlined), selectedIcon: Icon(Icons.call_end, color: Colors.purple), label: ''),
+          NavigationDestination(icon: Icon(Icons.video_file_outlined), selectedIcon: Icon(Icons.video_file, color: Colors.purple), label: ''),
+          NavigationDestination(icon: Icon(Icons.settings_outlined), selectedIcon: Icon(Icons.settings, color: Colors.purple), label: ''),
+        ],
+      ),
+    );
+  }
+}
+
+
+File: lib/screens/home_page.dart
+--------------------------------------------------------------------------------
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'package:permission_handler/permission_handler.dart';
+import '../localization/app_localizations.dart';
+import '../services/evidence_manager.dart';
+import '../services/location_service.dart';
+import '../db/database_helper.dart';
+import '../widgets/emergency_card.dart';
+import '../widgets/feature_icon.dart';
+
+// --- 1. HOME SCREEN ---
+// The main dashboard. This is what you see when you first open the app.
+// It contains the big "SOS" button and quick access to emergency numbers.
+class HomePage extends StatefulWidget {
+  final bool isSOSActive;
+  // This function is passed from the parent (MainNavigationScreen) to tell it "SOS was pressed!"
+  final VoidCallback onTriggerSOS;
+  const HomePage({super.key, required this.isSOSActive, required this.onTriggerSOS});
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin {
+  static const platform = MethodChannel('sahasi_sos_channel');
+  bool _isSendingLocation = false;
+  late AnimationController _sosController;
+
+  @override
+  void initState() {
+    super.initState();
+    // Initialize SOS button animation.
+    // The user must hold the button for 2 seconds to activate SOS.
+    _sosController = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 2),
+    )..addStatusListener((status) {
+      // If the animation finishes (user held it long enough), trigger SOS!
+      if (status == AnimationStatus.completed) {
+        HapticFeedback.heavyImpact();
+        widget.onTriggerSOS();
+        _sosController.reset();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _sosController.dispose();
+    super.dispose();
+  }
+
+  // Helper to make a phone call
+  Future<void> _makePhoneCall(String phoneNumber) async {
+    var status = await Permission.phone.request();
+    if (status.isDenied) return;
+    try {
+      await platform.invokeMethod('makeDirectCall', {'number': phoneNumber});
+    } on PlatformException {
+      final Uri launchUri = Uri(scheme: 'tel', path: phoneNumber);
+      await launchUrl(launchUri, mode: LaunchMode.externalApplication);
+    }
+  }
+
+  // Toggle manual video recording
+  void _toggleManualRecording() async {
+    setState(() {});
+    if (EvidenceManager().isRecording) {
+      await EvidenceManager().stopRecording();
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(context.loc.translate('stop_recording'))));
+    } else {
+      await EvidenceManager().startRecording();
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(context.loc.translate('start_recording'))));
+    }
+    setState(() {});
+  }
+
+  // Manually share location via SMS
+  Future<void> _manualShareLocation() async {
+    setState(() => _isSendingLocation = true);
+    final contacts = await DatabaseHelper.instance.readAllContacts();
+
+    final selectedContacts = contacts.where((c) => c['is_selected'] == 1).toList();
+    if (selectedContacts.isEmpty) {
+      setState(() => _isSendingLocation = false);
+      if(mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(context.loc.translate('no_contacts'))));
+      return;
+    }
+
+    if (await Permission.sms.request().isDenied || await Permission.location.request().isDenied) {
+      setState(() => _isSendingLocation = false);
+      return;
+    }
+
+    final message = await LocationService.getSmartSOSMessage(context.loc.translate('sos_message'));
+
+    int successCount = 0;
+    for (var contact in selectedContacts) {
+      try {
+        await platform.invokeMethod('sendBackgroundSMS', {'number': contact['number'], 'message': message});
+        successCount++;
+      } catch (e) { print("SMS Fail: $e"); }
+    }
+
+    setState(() => _isSendingLocation = false);
+
+    if (mounted && successCount > 0) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(context.loc.translate('location_sent_success')), backgroundColor: Colors.green));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final loc = context.loc;
+    final isRecording = EvidenceManager().isRecording;
+
+    return SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(16.0),
+        child: Column(
+          children: [
+            const SizedBox(height: 10),
+            Icon(Icons.shield, size: 50, color: Colors.purple),
+            Text(loc.translate('app_name'), style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.purple)),
+
+            const SizedBox(height: 24),
+
+            Align(alignment: Alignment.centerLeft, child: Text(loc.translate('emergency_numbers'), style: const TextStyle(fontWeight: FontWeight.bold))),
+            const SizedBox(height: 10),
+
+            EmergencyCard(
+              title: loc.translate('police'),
+              subtitle: "Nepal Police",
+              number: "100",
+              bgColor: Colors.red.shade50,
+              textColor: Colors.red,
+              onTap: () => _makePhoneCall("100"),
+            ),
+            EmergencyCard(
+              title: loc.translate('women_helpline'),
+              subtitle: "Women Commission",
+              number: "1145",
+              bgColor: Colors.purple.shade50,
+              textColor: Colors.purple,
+              onTap: () => _makePhoneCall("1145"),
+            ),
+            EmergencyCard(
+              title: loc.translate('ambulance'),
+              subtitle: "Emergency",
+              number: "102",
+              bgColor: Colors.blue.shade50,
+              textColor: Colors.blue,
+              onTap: () => _makePhoneCall("102"),
+            ),
+
+            const SizedBox(height: 24),
+
+            Center(
+              child: AnimatedBuilder(
+                animation: _sosController,
+                builder: (context, child) {
+                  final scale = 1.0 - (_sosController.value * 0.05);
+                  final secondsRemaining = 2 - (_sosController.value * 2).ceil();
+                  final isPressing = _sosController.isAnimating;
+
+                  return GestureDetector(
+                    onTapDown: (_) {
+                      if (!widget.isSOSActive) {
+                        HapticFeedback.lightImpact();
+                        _sosController.forward();
+                      }
+                    },
+                    onTapUp: (_) {
+                      if (_sosController.status != AnimationStatus.completed) _sosController.reset();
+                    },
+                    onTapCancel: () => _sosController.reset(),
+                    onTap: widget.isSOSActive ? () => ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("SOS active."))) : null,
+                    child: Transform.scale(
+                      scale: scale,
+                      child: Container(
+                        width: double.infinity,
+                        height: 160,
+                        clipBehavior: Clip.antiAlias,
+                        decoration: BoxDecoration(
+                          gradient: widget.isSOSActive
+                            ? const LinearGradient(colors: [Colors.teal, Colors.green])
+                            : const LinearGradient(colors: [Color(0xFFD32F2F), Color(0xFFB71C1C)]),
+                          borderRadius: BorderRadius.circular(20),
+                          boxShadow: [BoxShadow(color: Colors.grey.withOpacity(0.5), blurRadius: 10, offset: const Offset(0, 5))],
+                        ),
+                        child: Stack(
+                          children: [
+                            if (isPressing)
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: Container(
+                                  width: MediaQuery.of(context).size.width * _sosController.value,
+                                  height: 160,
+                                  color: Colors.black.withOpacity(0.2),
+                                ),
+                              ),
+                            Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(widget.isSOSActive ? Icons.sensors_rounded : Icons.fingerprint, size: 48, color: Colors.white),
+                                const SizedBox(height: 8),
+                                Center(child: Text(widget.isSOSActive ? "SOS ACTIVE" : loc.translate('sos_button'), style: const TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.bold))),
+                                if (!widget.isSOSActive)
+                                  Text(
+                                    isPressing ? "Activating in $secondsRemaining..." : loc.translate('hold_to_activate'),
+                                    style: TextStyle(color: Colors.white70, fontSize: isPressing ? 16 : 12, fontWeight: isPressing ? FontWeight.bold : FontWeight.normal)
+                                  ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 20),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              children: [
+                FeatureIcon(
+                  icon: isRecording ? Icons.stop_circle : Icons.video_camera_back,
+                  label: isRecording ? loc.translate('stop_evidence') : loc.translate('record_evidence'),
+                  onTap: _toggleManualRecording,
+                  isLoading: false,
+                  isActive: isRecording
+                ),
+                FeatureIcon(
+                  icon: Icons.share_location,
+                  label: _isSendingLocation ? loc.translate('sending_location') : loc.translate('share_location'),
+                  onTap: _manualShareLocation,
+                  isLoading: _isSendingLocation
+                ),
+              ],
+            )
+          ],
+        ),
+      ),
+    );
+  }
+}
