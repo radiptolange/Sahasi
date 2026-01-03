@@ -1,0 +1,121 @@
+import 'package:flutter/material.dart';
+
+/// Data model for a report appendix
+class ReportAppendix {
+  final String id;
+  final String title;
+  final String description;
+  final DateTime date;
+  final String? filePath; // Optional path if it's a file
+
+  ReportAppendix({
+    required this.id,
+    required this.title,
+    required this.description,
+    required this.date,
+    this.filePath,
+  });
+}
+
+/// Screen to view and manage report appendices (logs, extra notes, evidence links)
+class ReportAppendicesScreen extends StatefulWidget {
+  const ReportAppendicesScreen({super.key});
+
+  @override
+  State<ReportAppendicesScreen> createState() => _ReportAppendicesScreenState();
+}
+
+class _ReportAppendicesScreenState extends State<ReportAppendicesScreen> {
+  // Mock data for appendices
+  final List<ReportAppendix> _appendices = [
+    ReportAppendix(
+      id: '1',
+      title: 'Incident Log #001',
+      description: 'Auto-generated log of SOS activation.',
+      date: DateTime.now().subtract(const Duration(hours: 2)),
+    ),
+    ReportAppendix(
+      id: '2',
+      title: 'Witness Statement',
+      description: 'Recorded statement from a bystander.',
+      date: DateTime.now().subtract(const Duration(days: 1)),
+    ),
+  ];
+
+  void _addAppendix() {
+    // Mock functionality to add an appendix
+    setState(() {
+      _appendices.insert(
+        0,
+        ReportAppendix(
+          id: DateTime.now().toString(),
+          title: 'New Note',
+          description: 'User added note regarding the incident.',
+          date: DateTime.now(),
+        ),
+      );
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('New appendix added.')),
+    );
+  }
+
+  void _deleteAppendix(String id) {
+    setState(() {
+      _appendices.removeWhere((item) => item.id == id);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Report Appendices'),
+      ),
+      body: _appendices.isEmpty
+          ? const Center(child: Text('No appendices found.'))
+          : ListView.builder(
+              itemCount: _appendices.length,
+              itemBuilder: (context, index) {
+                final item = _appendices[index];
+                return Dismissible(
+                  key: Key(item.id),
+                  background: Container(color: Colors.red),
+                  onDismissed: (direction) {
+                    _deleteAppendix(item.id);
+                  },
+                  child: ListTile(
+                    leading: const Icon(Icons.description, color: Colors.blueGrey),
+                    title: Text(item.title),
+                    subtitle: Text(
+                      "${item.description}\n${item.date.toLocal().toString().split('.')[0]}",
+                    ),
+                    isThreeLine: true,
+                    onTap: () {
+                      // Handle viewing details
+                      showDialog(
+                        context: context,
+                        builder: (ctx) => AlertDialog(
+                          title: Text(item.title),
+                          content: Text(item.description),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(ctx),
+                              child: const Text('Close'),
+                            )
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                );
+              },
+            ),
+      floatingActionButton: FloatingActionButton(
+        onPressed: _addAppendix,
+        child: const Icon(Icons.add),
+        tooltip: 'Add Appendix',
+      ),
+    );
+  }
+}
